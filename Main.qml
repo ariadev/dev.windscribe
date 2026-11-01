@@ -41,9 +41,10 @@ Item {
   property bool internet: true
   property string updateAvailable: ""
 
-  // Verbatim CLI complaint from the last action that failed, surfaced in the
-  // panel. Cleared when a new action starts or a later status looks healthy.
+  // Action failures remain visible until the next action starts. Transient
+  // status failures clear after a healthy poll.
   property string lastError: ""
+  property bool actionError: false
 
   property bool everPolled: false
 
@@ -52,6 +53,7 @@ Item {
   property string iface: ""
   property string tunnelIp: ""
   property string publicIp: ""
+  property string publicIpStatus: "idle" // idle | loading | ready | unavailable
   property real rxBytes: -1
   property real txBytes: -1
   property real rxRate: 0           // bytes/sec
@@ -71,6 +73,7 @@ Item {
   property var bestEntry: null
   property bool locationsLoaded: false
   property real locationsFetchedMs: 0
+  property string locationError: ""
   readonly property bool locationsLoading: locationsProc.running
 
   // ----------------------------------------------------------- optimistic UI
@@ -121,6 +124,14 @@ Item {
   readonly property string connectProtocol: String(setting("protocol", "")).trim()
 
   readonly property bool showPublicIp: boolSetting("showPublicIp", false)
+  onShowPublicIpChanged: {
+    if (showPublicIp && connState === "connected") root.fetchPublicIp()
+    else if (!showPublicIp) {
+      publicIpProc.running = false
+      root.publicIp = ""
+      root.publicIpStatus = "idle"
+    }
+  }
 
   // ------------------------------------------------------------------ polls
 
@@ -150,7 +161,7 @@ Item {
 
   property bool statusPending: false
   property bool locationsPending: false
-  property bool locationsPendingForce: false
+  property var queuedActions: []
 
   // A CLI process that has exited has not necessarily released Windscribe's
   // single-instance lock yet, so back-to-back invocations still collide.
@@ -160,24 +171,38 @@ Item {
   Timer {
     id: drainTimer
     interval: 400
-    onTriggered: root.drainPending()
+    onTriggered: {
+      interval = 400
+      root.drainPending()
+    }
   }
 
   function drainPending() {
-    if (root.cliBusy) return
-    if (root.statusPending) { root.statusPending = false; root.refresh(); return }
+    if (root.cliBusy || drainTimer.running) return
+    if (root.queuedActions.length > 0) {
+      var next = root.queuedActions.shift()
+      root.lastError = ""
+      root.actionError = false
+      actionProc.command = next.command
+      actionProc.intent = next.intent
+      actionProc.retryCount = next.retryCount || 0
+      actionProc.running = true
+      return
+    }
+    if (root.statusPending) {
+      root.statusPending = false
+      statusProc.running = true
+      return
+    }
     if (root.locationsPending) {
-      var force = root.locationsPendingForce
       root.locationsPending = false
-      root.locationsPendingForce = false
-      root.loadLocations(force)
+      locationsProc.running = true
     }
   }
 
   function refresh() {
-    if (root.cliBusy) { root.statusPending = true; return }
-    root.statusPending = false
-    statusProc.running = true
+    root.statusPending = true
+    root.drainPending()
   }
 
   function refreshOnOpen() { root.refresh() }
@@ -186,15 +211,16 @@ Item {
     id: statusProc
     command: ["bash", "-c", root.statusScript]
     running: false
+    property bool timedOut: false
 
     onRunningChanged: {
-      if (running) { stallTimer.restart(); return }
+      if (running) { timedOut = false; stallTimer.restart(); return }
       stallTimer.stop()
     }
 
     stdout: StdioCollector {
       waitForEnd: true
-      onStreamFinished: root.parseStatus(text)
+      onStreamFinished: if (!statusProc.timedOut) root.parseStatus(text)
     }
   }
 
@@ -204,8 +230,9 @@ Item {
     id: stallTimer
     interval: 8000
     onTriggered: {
+      statusProc.timedOut = true
       statusProc.running = false
-      root.lastError = "windscribe-cli status timed out."
+      if (root.lastError === "") root.lastError = "windscribe-cli status timed out."
     }
   }
 
@@ -226,6 +253,7 @@ Item {
     onTriggered: {
       root.desired = ""
       if (root.lastError === "") root.lastError = "Windscribe did not reach the requested state."
+      root.actionError = true
     }
   }
 
@@ -264,7 +292,8 @@ Item {
       // are not part of the complaint.
       var complaint = lines.filter(function(l) { return l.trim() !== "" && l.indexOf("X-") !== 0 })
                            .join("\n").trim()
-      root.lastError = complaint !== "" ? complaint : "windscribe-cli returned no status."
+      if (!root.actionError)
+        root.lastError = complaint !== "" ? complaint : "windscribe-cli returned no status."
       root.everPolled = true
       return
     }
@@ -314,16 +343,18 @@ Item {
     if (root.connState === "connected" && previous !== "connected") {
       root.connectedSinceMs = Date.now()
       root.publicIp = ""
-      if (root.showPublicIp) publicIpProc.running = true
+      if (root.showPublicIp) root.fetchPublicIp()
     } else if (root.connState !== "connected" && previous === "connected") {
       root.connectedSinceMs = 0
       root.publicIp = ""
+      root.publicIpStatus = "idle"
+      publicIpProc.running = false
       root.rxRate = 0
       root.txRate = 0
     }
 
     // A status that parsed cleanly means whatever went wrong before is stale.
-    if (root.connState !== "unknown") root.lastError = ""
+    if (root.connState !== "unknown" && !root.actionError) root.lastError = ""
 
     root.sampleThroughput(extra)
     root.everPolled = true
@@ -367,6 +398,13 @@ Item {
     root.lastSampleMs = now
   }
 
+  function fetchPublicIp() {
+    if (!root.showPublicIp || root.connState !== "connected" || publicIpProc.running) return
+    root.publicIp = ""
+    root.publicIpStatus = "loading"
+    publicIpProc.running = true
+  }
+
   Process {
     id: publicIpProc
     command: ["bash", "-c", "curl -sf --max-time 5 https://api.ipify.org"]
@@ -377,9 +415,14 @@ Item {
         var ip = String(text || "").trim()
         // Only accept something that actually looks like an address; the
         // endpoint returning an HTML error page must not land in the panel.
+        if (!root.showPublicIp || root.connState !== "connected") return
         root.publicIp = /^[0-9a-fA-F:.]{7,45}$/.test(ip) ? ip : ""
+        root.publicIpStatus = root.publicIp !== "" ? "ready" : "unavailable"
       }
     }
+    onExited: Qt.callLater(function() {
+      if (!publicIpProc.running && root.publicIpStatus === "loading") root.publicIpStatus = "unavailable"
+    })
   }
 
   // ---------------------------------------------------------------- actions
@@ -413,8 +456,19 @@ Item {
 
     property string outText: ""
     property string errText: ""
+    property string intent: ""
+    property int retryCount: 0
 
-    onRunningChanged: if (running) { outText = ""; errText = "" }
+    property bool timedOut: false
+
+    onRunningChanged: {
+      if (running) {
+        timedOut = false
+        outText = ""
+        errText = ""
+        actionStallTimer.restart()
+      } else actionStallTimer.stop()
+    }
 
     stdout: StdioCollector { waitForEnd: true; onStreamFinished: actionProc.outText = text.trim() }
     stderr: StdioCollector { waitForEnd: true; onStreamFinished: actionProc.errText = text.trim() }
@@ -422,22 +476,46 @@ Item {
     onExited: {
       // The collectors may still be draining when this fires.
       Qt.callLater(function() {
+        if (actionProc.timedOut) { root.refresh(); return }
         var combined = [actionProc.outText, actionProc.errText].filter(function(s) { return s !== "" }).join("\n")
+        if (combined.toLowerCase().indexOf("already running") >= 0 && actionProc.retryCount < 3) {
+          root.queuedActions.unshift({ command: actionProc.command, intent: actionProc.intent,
+                                       retryCount: actionProc.retryCount + 1 })
+          drainTimer.interval = 1500
+          drainTimer.restart()
+          return
+        }
         if (root.looksLikeFailure(combined)) {
           root.lastError = combined
-          root.desired = ""
+          root.actionError = true
+          if (actionProc.intent !== "" && root.desired === actionProc.intent && root.queuedActions.length === 0)
+            root.desired = ""
+        } else if (combined.toLowerCase().indexOf("already running") >= 0) {
+          root.lastError = "Windscribe CLI remained busy. Try again."
+          root.actionError = true
+          if (root.queuedActions.length === 0) root.desired = ""
         }
         root.refresh()
       })
     }
   }
 
+  Timer {
+    id: actionStallTimer
+    interval: 15000
+    onTriggered: {
+      actionProc.timedOut = true
+      actionProc.running = false
+      root.lastError = "Windscribe command timed out."
+      root.actionError = true
+      if (root.queuedActions.length === 0) root.desired = ""
+    }
+  }
+
   function runAction(command, intent) {
-    if (actionProc.running) return
-    root.lastError = ""
     if (intent !== undefined && intent !== "") root.desired = intent
-    actionProc.command = command
-    actionProc.running = true
+    root.queuedActions.push({ command: command, intent: intent || "" })
+    root.drainPending()
   }
 
   // `-n` returns immediately instead of blocking for the whole handshake, so a
@@ -476,13 +554,8 @@ Item {
 
   function loadLocations(force) {
     if (!force && root.locationsLoaded && Date.now() - root.locationsFetchedMs < 600000) return
-    if (root.cliBusy) {
-      root.locationsPending = true
-      if (force) root.locationsPendingForce = true
-      return
-    }
-    root.locationsFetchedMs = Date.now()
-    locationsProc.running = true
+    root.locationsPending = true
+    root.drainPending()
   }
 
   // Lines read `Region - City - Nickname (Speed)`, with a literal `(Disabled)`
@@ -564,7 +637,12 @@ Item {
     // Windscribe GUI can hold the CLI too, and that reads as an empty list.
     // Retry rather than replacing a good list with nothing.
     if (all.length === 0 && text.toLowerCase().indexOf("already running") >= 0) {
+      root.locationError = "Windscribe CLI is busy. Retrying locations…"
       locationsRetry.restart()
+      return
+    }
+    if (all.length === 0) {
+      root.locationError = "Windscribe returned no locations. Refresh to retry."
       return
     }
 
@@ -598,6 +676,8 @@ Item {
     root.staticIps = statics
 
     root.locationsLoaded = true
+    root.locationsFetchedMs = Date.now()
+    root.locationError = ""
   }
 
   Timer {
@@ -652,10 +732,8 @@ Item {
     return dash > 0 ? full.substring(0, dash) : full
   }
 
-  // Data usage compressed to fit on the meta line: "2.70 GB" / "Unlimited"
-  // becomes "2.7GB/∞". parseFloat drops the trailing zeros the CLI pads its
-  // figures with, and an unmetered plan is a symbol rather than a word — the
-  // line it sits on is already carrying four facts.
+  // Compact data usage for the panel's dedicated row: "2.70 GB" /
+  // "Unlimited" becomes "2.7GB/∞". The CLI pads figures with trailing zeros.
   readonly property string dataSummary: {
     if (root.dataUsed === "") return ""
     var match = root.dataUsed.match(/^([\d.]+)\s*(\S+)$/)

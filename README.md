@@ -14,7 +14,8 @@ location the CLI knows about.
   in flight, and carries a dot when something needs you (a failed action, or a
   session that is signed out).
 - **The connection, in full** — city and server nickname, protocol, uptime,
-  tunnel IP, live throughput, and data used against your plan's allowance.
+  tunnel IP, live throughput, and data used against your plan's allowance. The
+  summary and controls stay visible while the location list scrolls.
 - **Controls** — connect, disconnect, jump to the fastest location, and a
   firewall toggle.
 - **Every location, searchable** — favourites and static IPs first, then all
@@ -26,6 +27,7 @@ location the CLI knows about.
 
 - `windscribe-cli` on `PATH`, signed in (`windscribe-cli login`).
 - `bash`, `ip` and `awk` — used to read the tunnel interface's byte counters.
+- `curl` — only if you enable the optional public IP lookup.
 
 Nothing is compiled or installed. The widget never asks for or handles your
 credentials; signing in stays a terminal job.
@@ -69,6 +71,7 @@ omarchy bar set dev.windscribe protocol tcp:80
 `showPublicIp` is off by default because it is the only thing this widget does
 that leaves your machine: it fetches your address from `api.ipify.org`. Every
 other reading comes from `windscribe-cli` and `/sys/class/net`.
+If the lookup fails, the panel shows **Unavailable** with a retry button.
 
 ## Mouse
 
@@ -114,12 +117,23 @@ worth knowing if you hack on it:
   recognised from the text it printed.
 - **It is single-instance.** A second invocation prints `Windscribe CLI is
   already running` instead of doing its job, and the lock outlives the process
-  by a moment. Every call this widget makes goes through one gate with a short
-  gap between calls, and a collision retries rather than being reported as a
-  VPN problem.
+  by a moment. Every call this widget makes goes through one queue with a short
+  gap between calls. Actions take priority over reads; collisions with the
+  Windscribe GUI get three retries before the panel reports an error.
+
+A failed location refresh keeps the last working list in the panel. Use its
+retry button or press `r` to try again. An action error stays visible until
+the next action begins.
 
 Uptime is tracked client-side, because the CLI does not report it — so it is
 only shown for a connection this widget watched come up.
+
+## Verify changes
+
+```bash
+/usr/lib/qt6/bin/qmllint Main.qml Panel.qml
+node --test tests/verify.mjs
+```
 
 ## License
 

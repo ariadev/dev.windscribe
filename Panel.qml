@@ -116,6 +116,15 @@ Panel {
     return out
   }
 
+  // Reserve a useful list viewport, but let the card shrink when there is no
+  // list (notably while signed out). KeyboardPanel caps it to the screen.
+  readonly property real listTargetHeight: windscribe.connState === "logged-out"
+    ? 0 : root.rows.length > 0
+          ? Math.min(listColumn.implicitHeight, Style.space(300))
+          : Math.max(listColumn.implicitHeight, Style.space(100))
+  readonly property real searchReserve: windscribe.connState === "logged-out"
+    ? 0 : searchField.implicitHeight + Style.space(12)
+
   // Offset of each section's first row within `rows`, so a row delegate can
   // work out its own flat index without the sections being flattened in QML.
   readonly property var sectionOffsets: {
@@ -135,28 +144,42 @@ Panel {
     return root.rows[root.clamp(root.selectedIndex, 0, root.rows.length - 1)]
   }
 
+  function enabledIndex(from, direction) {
+    for (var i = from; i >= 0 && i < root.rows.length; i += direction)
+      if (!root.rows[i].disabled) return i
+    return -1
+  }
+
   function moveCursor(delta) {
     if (root.rows.length === 0) return
     if (!root.cursorActive) {
       root.cursorActive = true
-      root.selectedIndex = root.clamp(root.selectedIndex, 0, root.rows.length - 1)
+      var first = root.enabledIndex(root.clamp(root.selectedIndex, 0, root.rows.length - 1), delta > 0 ? 1 : -1)
+      if (first < 0) first = root.enabledIndex(delta > 0 ? 0 : root.rows.length - 1, delta > 0 ? 1 : -1)
+      if (first < 0) { root.cursorActive = false; return }
+      root.selectedIndex = first
       root.revealSelected()
       return
     }
-    root.selectedIndex = root.clamp(root.selectedIndex + delta, 0, root.rows.length - 1)
+    var next = root.enabledIndex(root.selectedIndex + delta, delta > 0 ? 1 : -1)
+    if (next < 0) return
+    root.selectedIndex = next
     root.revealSelected()
   }
 
   function jumpCursor(index) {
     if (root.rows.length === 0) return
     root.cursorActive = true
-    root.selectedIndex = root.clamp(index, 0, root.rows.length - 1)
+    var start = root.clamp(index, 0, root.rows.length - 1)
+    var next = root.enabledIndex(start, index === 0 ? 1 : -1)
+    if (next < 0) { root.cursorActive = false; return }
+    root.selectedIndex = next
     root.revealSelected()
   }
 
   function activateCursor() {
     var entry = root.selectedEntry()
-    if (!entry) return
+    if (!entry || entry.disabled) return
     windscribe.connectToEntry(entry)
   }
 
@@ -170,7 +193,7 @@ Panel {
     if (!panelFlick) return
     var item = root.rowItems[root.selectedIndex]
     if (!item) return
-    var top = item.mapToItem(column, 0, 0).y
+    var top = item.mapToItem(listColumn, 0, 0).y
     var bottom = top + item.height
     var margin = Style.space(8)
     if (top - margin < panelFlick.contentY)
@@ -181,8 +204,9 @@ Panel {
   }
 
   onQueryChanged: {
-    root.selectedIndex = 0
-    root.cursorActive = root.query !== "" && root.rows.length > 0
+    var first = root.enabledIndex(0, 1)
+    root.selectedIndex = first < 0 ? 0 : first
+    root.cursorActive = root.query !== "" && first >= 0
   }
 
   function focusSearch() {
@@ -207,6 +231,7 @@ Panel {
     root.cursorActive = false
     root.selectedIndex = 0
     root.nowMs = Date.now()
+    if (fixedFlick) fixedFlick.contentY = 0
     if (panelFlick) panelFlick.contentY = 0
     windscribe.refreshOnOpen()
     windscribe.loadLocations(false)
@@ -332,7 +357,9 @@ Panel {
     open: root.opened
     focusTarget: keyCatcher
     contentWidth: panel.fittedContentWidth(Style.space(400))
-    contentHeight: panel.fittedContentHeight(column.implicitHeight, Style.space(620))
+    contentHeight: panel.fittedContentHeight(fixedColumn.implicitHeight + root.searchReserve
+                   + (root.listTargetHeight > 0 ? Style.space(12) + root.listTargetHeight : 0),
+                   Style.space(620))
 
     PanelKeyCatcher {
       id: keyCatcher
@@ -356,230 +383,313 @@ Panel {
         else if (t === "G") root.jumpCursor(root.rows.length - 1)
       }
 
-      Flickable {
-        id: panelFlick
+      Column {
+        id: panelColumn
         anchors.fill: parent
-        contentWidth: width
-        contentHeight: column.implicitHeight
-        clip: true
-        boundsBehavior: Flickable.StopAtBounds
-        flickableDirection: Flickable.VerticalFlick
-        interactive: contentHeight > height
-        ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+        spacing: Style.space(12)
 
-        Column {
-          id: column
-          width: panelFlick.width
-          spacing: Style.space(12)
-
-          // ---------------- Hero: what the connection is right now ----------
-
-          PanelHero {
-            id: hero
-            width: parent.width
-            // The city alone; the server nickname, protocol, allowance and
-            // uptime all share the meta line below it. Data usage is a figure
-            // worth a glance, not a sentence, so it rides there in its short
-            // form rather than taking a box of its own.
-            title: windscribe.connected && windscribe.shortLocation !== "" ? windscribe.shortLocation
-                 : (windscribe.connState === "logged-out" ? "Windscribe" : windscribe.stateLabel)
-            meta: {
-              if (windscribe.connState === "logged-out") return "Signed out"
-              if (!windscribe.internet) return "No internet connectivity"
-              if (windscribe.connected) {
-                var bits = []
-                if (windscribe.serverNickname !== "") bits.push(windscribe.serverNickname)
-                if (windscribe.protocol !== "") bits.push(windscribe.protocol)
-                if (windscribe.dataSummary !== "") bits.push(windscribe.dataSummary)
-                if (windscribe.connectedSinceMs > 0)
-                  bits.push("up " + windscribe.formatDuration(root.nowMs - windscribe.connectedSinceMs))
-                return bits.length > 0 ? bits.join(" · ") : "Connected"
-              }
-              // Disconnected still has an allowance worth showing.
-              return windscribe.dataSummary !== ""
-                     ? windscribe.stateLabel + " · " + windscribe.dataSummary
-                     : windscribe.stateLabel
-            }
-            detail: ""
-            foreground: root.foreground
-            fontFamily: root.fontFamily
-            iconOpacity: windscribe.connected ? 1.0 : 0.5
-            iconComponent: Component {
-              Text {
-                text: root.glyph
-                color: root.connected ? root.accent : root.dim
-                font.family: root.fontFamily
-                font.pixelSize: Style.font.display
-              }
-            }
-          }
-
-          // ---------------- Error strip ------------------------------------
-
-          Text {
-            visible: windscribe.lastError !== ""
-            width: parent.width
-            text: windscribe.lastError
-            color: root.urgent
-            font.family: root.fontFamily
-            font.pixelSize: Style.font.bodySmall
-            wrapMode: Text.WordWrap
-          }
-
-          // ---------------- Signed out ------------------------------------
-
-          Text {
-            visible: windscribe.connState === "logged-out"
-            width: parent.width
-            text: "Sign in from a terminal with `windscribe-cli login`, then reopen this panel."
-            color: root.dim
-            font.family: root.fontFamily
-            font.pixelSize: Style.font.bodySmall
-            wrapMode: Text.WordWrap
-            horizontalAlignment: Text.AlignHCenter
-          }
-
-          // ---------------- Connection facts ------------------------------
+        // The connection and controls stay put. On a very short screen this
+        // area can scroll too, leaving room for at least a small location list.
+        Flickable {
+          id: fixedFlick
+          width: parent.width
+          height: Math.min(fixedColumn.implicitHeight,
+                           Math.max(0, panelColumn.height
+                                    - root.searchReserve
+                                    - (panelFlick.visible ? Style.space(120) + panelColumn.spacing : 0)))
+          contentWidth: width
+          contentHeight: fixedColumn.implicitHeight
+          clip: true
+          boundsBehavior: Flickable.StopAtBounds
+          flickableDirection: Flickable.VerticalFlick
+          interactive: contentHeight > height
+          ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
 
           Column {
-            visible: windscribe.connected
-            width: parent.width
-            spacing: Style.space(4)
+            id: fixedColumn
+            width: fixedFlick.width
+            spacing: Style.space(12)
 
-            FactRow {
+            // ---------------- Hero: what the connection is right now ----------
+
+            PanelHero {
+              id: hero
               width: parent.width
-              label: "Tunnel IP"
-              value: windscribe.tunnelIp !== "" ? windscribe.tunnelIp : "—"
-            }
-
-            FactRow {
-              width: parent.width
-              visible: root.showPublicIp
-              label: "Public IP"
-              value: windscribe.publicIp !== "" ? windscribe.publicIp : "looking up…"
-            }
-
-            FactRow {
-              width: parent.width
-              visible: windscribe.hasRates
-              label: "Throughput"
-              value: "↓ " + windscribe.formatRate(windscribe.rxRate) + "   ↑ " + windscribe.formatRate(windscribe.txRate)
-            }
-          }
-
-          // ---------------- Controls --------------------------------------
-
-          Row {
-            visible: windscribe.connState !== "logged-out"
-            width: parent.width
-            spacing: Style.spacing.controlGap
-
-            Button {
-              text: windscribe.connected || windscribe.effectiveState === "connecting" ? "Disconnect" : "Connect"
-              iconText: windscribe.connected || windscribe.effectiveState === "connecting" ? "󰅖" : "󰐊"
+              title: windscribe.location !== "" && windscribe.shortLocation !== ""
+                     ? windscribe.shortLocation : "Windscribe"
+              detail: windscribe.connState === "logged-out" ? "Signed out" : windscribe.stateLabel
+              meta: !windscribe.internet ? "No internet connectivity"
+                    : windscribe.serverNickname
               foreground: root.foreground
-              accent: root.accent
-              bordered: true
-              enabled: !windscribe.busy || windscribe.transitioning
-              onClicked: windscribe.toggleConnection()
-            }
-
-            Button {
-              text: "Best"
-              iconText: "󰓅"
-              foreground: root.foreground
-              accent: root.accent
-              bordered: true
-              tooltipText: "Connect to the fastest location"
-              onClicked: windscribe.connectBest()
-            }
-          }
-
-          Toggle {
-            width: parent.width
-            visible: windscribe.connState !== "logged-out"
-            label: "Firewall"
-            description: windscribe.firewall ? "Blocking traffic outside the tunnel"
-                                       : "Traffic is allowed outside the tunnel"
-            checked: windscribe.firewall
-            foreground: root.foreground
-            accent: root.accent
-            fontFamily: root.fontFamily
-            onClicked: windscribe.setFirewall(!windscribe.firewall)
-          }
-
-          PanelSeparator {
-            visible: windscribe.connState !== "logged-out"
-            foreground: root.foreground
-          }
-
-          // ---------------- Locations --------------------------------------
-
-          TextField {
-            id: searchField
-            visible: windscribe.connState !== "logged-out"
-            width: parent.width
-            foreground: root.foreground
-            accent: root.accent
-            placeholderText: windscribe.locationsLoaded ? "Search locations" : "Loading locations…"
-            onTextChanged: root.query = text
-            onActiveFocusChanged: root.searchFocused = activeFocus
-            onAccepted: root.activateCursor()
-
-            Keys.onPressed: function(event) {
-              if (event.key === Qt.Key_Down) {
-                root.moveCursor(1)
-                event.accepted = true
-              } else if (event.key === Qt.Key_Up) {
-                root.moveCursor(-1)
-                event.accepted = true
-              } else if (event.key === Qt.Key_Escape) {
-                if (root.query !== "") { searchField.text = "" }
-                else root.leaveSearch()
-                event.accepted = true
-              } else if (event.key === Qt.Key_Tab) {
-                root.leaveSearch()
-                event.accepted = true
+              fontFamily: root.fontFamily
+              iconOpacity: windscribe.connected ? 1.0 : 0.5
+              iconComponent: Component {
+                Text {
+                  text: root.glyph
+                  color: root.connected ? root.accent : root.dim
+                  font.family: root.fontFamily
+                  font.pixelSize: Style.font.display
+                }
               }
             }
-          }
 
-          Text {
-            visible: windscribe.connState !== "logged-out" && windscribe.locationsLoaded && root.rows.length === 0
-            width: parent.width
-            text: root.query !== "" ? "No location matches “" + root.query + "”."
-                                    : "No locations reported by windscribe-cli."
-            color: root.dim
-            font.family: root.fontFamily
-            font.pixelSize: Style.font.bodySmall
-            horizontalAlignment: Text.AlignHCenter
-          }
+            // ---------------- Error strip ------------------------------------
 
-          Repeater {
-            model: windscribe.connState === "logged-out" ? [] : root.sections
+            Text {
+              visible: windscribe.lastError !== ""
+              width: parent.width
+              text: windscribe.lastError
+              color: root.urgent
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.bodySmall
+              wrapMode: Text.WordWrap
+            }
+
+            // ---------------- Signed out ------------------------------------
+
+            Text {
+              visible: windscribe.connState === "logged-out"
+              width: parent.width
+              text: "Sign in from a terminal with `windscribe-cli login`, then reopen this panel."
+              color: root.dim
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.bodySmall
+              wrapMode: Text.WordWrap
+              horizontalAlignment: Text.AlignHCenter
+            }
+
+            // ---------------- Connection facts ------------------------------
 
             Column {
-              id: section
-              required property var modelData
-              required property int index
+              visible: windscribe.connState !== "logged-out"
+              width: parent.width
+              spacing: Style.space(4)
 
-              width: column.width
-              spacing: Style.space(6)
-
-              PanelSectionHeader {
-                text: section.modelData.title
-                foreground: root.foreground
-                fontFamily: root.fontFamily
+              FactRow {
+                width: parent.width
+                visible: windscribe.connected && windscribe.protocol !== ""
+                label: "Protocol"
+                value: windscribe.protocol
               }
 
-              Repeater {
-                model: section.modelData.items
-                LocationRow {
-                  required property var modelData
-                  required property int index
-                  width: column.width
-                  entry: modelData
-                  flatIndex: root.sectionOffsets[section.index] + index
+              FactRow {
+                width: parent.width
+                visible: windscribe.dataSummary !== ""
+                label: "Data used"
+                value: windscribe.dataSummary
+              }
+
+              FactRow {
+                width: parent.width
+                visible: windscribe.connected && windscribe.connectedSinceMs > 0
+                label: "Uptime"
+                value: windscribe.formatDuration(root.nowMs - windscribe.connectedSinceMs)
+              }
+
+              FactRow {
+                width: parent.width
+                visible: windscribe.connected
+                label: "Tunnel IP"
+                value: windscribe.tunnelIp !== "" ? windscribe.tunnelIp : "—"
+              }
+
+              FactRow {
+                width: parent.width
+                visible: root.showPublicIp
+                label: "Public IP"
+                value: windscribe.publicIpStatus === "loading" ? "Looking up…"
+                     : windscribe.publicIpStatus === "unavailable" ? "Unavailable"
+                     : windscribe.publicIp !== "" ? windscribe.publicIp : "—"
+              }
+
+              Button {
+                visible: root.showPublicIp && windscribe.publicIpStatus === "unavailable"
+                text: "Retry public IP"
+                foreground: root.foreground
+                accent: root.accent
+                bordered: true
+                onClicked: windscribe.fetchPublicIp()
+              }
+
+              FactRow {
+                width: parent.width
+                visible: windscribe.hasRates
+                label: "Throughput"
+                value: "↓ " + windscribe.formatRate(windscribe.rxRate) + "   ↑ " + windscribe.formatRate(windscribe.txRate)
+              }
+            }
+
+            // ---------------- Controls --------------------------------------
+
+            Row {
+              visible: windscribe.connState !== "logged-out"
+              width: parent.width
+              spacing: Style.spacing.controlGap
+
+              Button {
+                width: parent.width - bestButton.width - parent.spacing
+              text: windscribe.effectiveState === "disconnecting" ? "Disconnecting…"
+                    : windscribe.effectiveState === "connecting" ? "Cancel connection"
+                    : windscribe.connected ? "Disconnect" : "Connect"
+              iconText: windscribe.connected || windscribe.effectiveState === "connecting" ? "󰅖" : "󰐊"
+                foreground: root.foreground
+                accent: root.accent
+                bordered: true
+                selected: true
+              enabled: windscribe.effectiveState !== "disconnecting"
+                       && (!windscribe.busy || windscribe.transitioning)
+                onClicked: windscribe.toggleConnection()
+              }
+
+              Button {
+                id: bestButton
+                text: "Best"
+                iconText: "󰓅"
+                foreground: root.foreground
+                accent: root.accent
+                bordered: true
+                tooltipText: "Connect to the fastest location"
+                onClicked: windscribe.connectBest()
+              }
+            }
+
+            Toggle {
+              width: parent.width
+              visible: windscribe.connState !== "logged-out"
+              label: "Firewall"
+              description: windscribe.firewall ? "Blocking traffic outside the tunnel"
+                                         : "Traffic is allowed outside the tunnel"
+              checked: windscribe.firewall
+              foreground: root.foreground
+              accent: root.accent
+              fontFamily: root.fontFamily
+              onClicked: windscribe.setFirewall(!windscribe.firewall)
+            }
+
+            PanelSeparator {
+              visible: windscribe.connState !== "logged-out"
+              foreground: root.foreground
+            }
+
+          }
+        }
+
+        // Search stays visible even when the connection area has to scroll.
+        TextField {
+          id: searchField
+          visible: windscribe.connState !== "logged-out"
+          width: parent.width
+          foreground: root.foreground
+          accent: root.accent
+          placeholderText: windscribe.locationsLoaded ? "Search locations"
+                         : windscribe.locationsLoading ? "Loading locations…" : "Locations unavailable"
+          onTextChanged: root.query = text
+          onActiveFocusChanged: root.searchFocused = activeFocus
+          onAccepted: root.activateCursor()
+
+          Keys.onPressed: function(event) {
+            if (event.key === Qt.Key_Down) {
+              root.moveCursor(1)
+              event.accepted = true
+            } else if (event.key === Qt.Key_Up) {
+              root.moveCursor(-1)
+              event.accepted = true
+            } else if (event.key === Qt.Key_Escape) {
+              if (root.query !== "") { searchField.text = "" }
+              else root.leaveSearch()
+              event.accepted = true
+            } else if (event.key === Qt.Key_Tab) {
+              root.leaveSearch()
+              event.accepted = true
+            }
+          }
+        }
+
+        Flickable {
+          id: panelFlick
+          visible: root.listTargetHeight > 0 && windscribe.connState !== "logged-out"
+          width: parent.width
+          height: visible ? Math.max(0, panelColumn.height - fixedFlick.height
+                                     - root.searchReserve - panelColumn.spacing) : 0
+          contentWidth: width
+          contentHeight: listColumn.implicitHeight
+          clip: true
+          boundsBehavior: Flickable.StopAtBounds
+          flickableDirection: Flickable.VerticalFlick
+          interactive: contentHeight > height
+          ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+
+          Column {
+            id: listColumn
+            width: panelFlick.width
+            spacing: Style.space(12)
+
+            Text {
+              visible: !windscribe.locationsLoaded && windscribe.locationError === ""
+              width: parent.width
+              text: windscribe.locationsLoading ? "Loading locations…" : "Waiting for locations…"
+              color: root.dim
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.bodySmall
+              horizontalAlignment: Text.AlignHCenter
+            }
+
+            Text {
+              visible: windscribe.locationError !== "" && windscribe.connState !== "logged-out"
+              width: parent.width
+              text: windscribe.locationError
+              color: root.urgent
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.bodySmall
+              wrapMode: Text.WordWrap
+            }
+
+            Button {
+              visible: windscribe.locationError !== "" && windscribe.connState !== "logged-out"
+              text: "Retry locations"
+              foreground: root.foreground
+              accent: root.accent
+              bordered: true
+              onClicked: windscribe.loadLocations(true)
+            }
+
+            Text {
+              visible: windscribe.connState !== "logged-out" && windscribe.locationsLoaded && root.rows.length === 0
+              width: parent.width
+              text: root.query !== "" ? "No location matches “" + root.query + "”."
+                                      : "No locations reported by windscribe-cli."
+              color: root.dim
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.bodySmall
+              horizontalAlignment: Text.AlignHCenter
+            }
+
+            Repeater {
+              model: windscribe.connState === "logged-out" ? [] : root.sections
+
+              Column {
+                id: section
+                required property var modelData
+                required property int index
+
+                width: listColumn.width
+                spacing: Style.space(6)
+
+                PanelSectionHeader {
+                  text: section.modelData.title
+                  foreground: root.foreground
+                  fontFamily: root.fontFamily
+                }
+
+                Repeater {
+                  model: section.modelData.items
+                  LocationRow {
+                    required property var modelData
+                    required property int index
+                    width: listColumn.width
+                    entry: modelData
+                    flatIndex: root.sectionOffsets[section.index] + index
+                  }
                 }
               }
             }
@@ -637,8 +747,8 @@ Panel {
       var entry = locationRow.entry
       if (!entry || !root.connected) return false
       var current = root.currentLocation
-      return current === entry.city + " - " + entry.nickname
-          || current === entry.city
+      return (entry.nickname !== "" && current === entry.city + " - " + entry.nickname)
+          || (entry.nickname === "" && current === entry.city)
           || (entry.nickname !== "" && current === entry.nickname)
     }
 
