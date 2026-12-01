@@ -207,6 +207,7 @@ Panel {
     var first = root.enabledIndex(0, 1)
     root.selectedIndex = first < 0 ? 0 : first
     root.cursorActive = root.query !== "" && first >= 0
+    if (panelFlick) panelFlick.contentY = 0
   }
 
   function focusSearch() {
@@ -396,18 +397,18 @@ Panel {
           height: Math.min(fixedColumn.implicitHeight,
                            Math.max(0, panelColumn.height
                                     - root.searchReserve
-                                    - (panelFlick.visible ? Style.space(120) + panelColumn.spacing : 0)))
+                                    - (panelFlick.visible ? Math.min(Style.space(120), root.listTargetHeight) + panelColumn.spacing : 0)))
           contentWidth: width
           contentHeight: fixedColumn.implicitHeight
           clip: true
           boundsBehavior: Flickable.StopAtBounds
           flickableDirection: Flickable.VerticalFlick
           interactive: contentHeight > height
-          ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+          ScrollBar.vertical: ScrollBar { id: fixedScrollBar; policy: ScrollBar.AsNeeded }
 
           Column {
             id: fixedColumn
-            width: fixedFlick.width
+            width: fixedFlick.width - (fixedScrollBar.visible ? fixedScrollBar.width + Style.space(4) : 0)
             spacing: Style.space(12)
 
             // ---------------- Hero: what the connection is right now ----------
@@ -617,11 +618,11 @@ Panel {
           boundsBehavior: Flickable.StopAtBounds
           flickableDirection: Flickable.VerticalFlick
           interactive: contentHeight > height
-          ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+          ScrollBar.vertical: ScrollBar { id: listScrollBar; policy: ScrollBar.AsNeeded }
 
           Column {
             id: listColumn
-            width: panelFlick.width
+            width: panelFlick.width - (listScrollBar.visible ? listScrollBar.width + Style.space(4) : 0)
             spacing: Style.space(12)
 
             Text {

@@ -125,3 +125,8 @@ test("keyboard selection skips unavailable locations", () => {
   activate();
   assert.equal(connected, true);
 });
+
+test("fixedFlick.height clamps list reserve to listTargetHeight and onQueryChanged resets scroll", () => {
+  assert.match(panel, /Math\.min\(Style\.space\(120\),\s*root\.listTargetHeight\)/);
+  assert.match(panel, /onQueryChanged:\s*\{[\s\S]*?if\s*\(panelFlick\)\s*panelFlick\.contentY\s*=\s*0[\s\S]*?\}/);
+});
