@@ -387,6 +387,7 @@ Panel {
       Column {
         id: panelColumn
         anchors.fill: parent
+        anchors.rightMargin: -Style.space(12)
         spacing: Style.space(12)
 
         // The connection and controls stay put. On a very short screen this
