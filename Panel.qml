@@ -579,7 +579,7 @@ Panel {
         TextField {
           id: searchField
           visible: windscribe.connState !== "logged-out"
-          width: parent.width
+          width: parent.width - Style.space(12)
           foreground: root.foreground
           accent: root.accent
           placeholderText: windscribe.locationsLoaded ? "Search locations"
